@@ -33,6 +33,8 @@ project's thesis.
 | Model | `Qwen2.5-0.5B` primary, `Qwen2.5-1.5B-Instruct` as a scale check — both already in the local HF cache | Small enough that a few gradient steps are cheap *relative to* a forward pass, which is the entire premise. At 7B the adaptation would dominate and the compute question answers itself trivially |
 | Adaptation surface | **LoRA** (r=8, attn + MLP projections) as the headline, **full-model** and **LayerNorm-only** as arms | Revert is exact and free with LoRA — drop the adapter. Full-model revert needs a verified snapshot, which is a stability issue in its own right and gets measured rather than assumed |
 | Task format | Closed-set classification scored by **label log-likelihood**, no sampling | Deterministic and seed-free at eval time. A generative metric would mix decoding noise into an effect we expect to be small |
+| Prompt | **0-shot** (instruction + query + cue) | Settled by Phase 0b, against expectation: 0-shot beat every k in {2,4,8,16} on 7 of 14 slice cells and is 3.9× cheaper. The k-shot prompt injects a label bias — on clean `ag_news` it predicted class 2 on 44/100 items against 25 true |
+| Scoring rule | **`Scoring.SUM`** (raw log-prob; every verbalizer is one token, so `MEAN` coincides) | Contextual calibration helps only where there is prompt bias to repair. At 0-shot there is none, and it costs −0.033 on both clean and headroom cells, winning 4/16 |
 | Shift | A **graded** shift suite (severity 0–4) over cached base datasets, not a single shifted test set | A one-point shift can only answer "did it help". A severity axis answers "where does it start to pay", which is the actual finding. See "Why not a stock benchmark" |
 | Accounting | Every forward, backward and optimizer step charged to one shared `CallLedger`, in analytic FLOPs *and* wall clock | Same contract as the sibling projects. A method that self-reports its own cost flatters itself — and LoRA in particular invites a wrong FLOP count (see the compute contract) |
 | Oracle arm | TTT on the **true label** of the test item | The ceiling. Excluded from every headline number; it exists so a null result can be read as "the objective is wrong" rather than "adaptation cannot help here" |
@@ -81,8 +83,22 @@ and every comparison is reported twice:
 - **Per-item accuracy**, the natural unit.
 - **Per-FLOP and per-second**, against a **compute-matched frozen baseline**
   handed the TTT arm's measured budget and allowed to spend it the way a frozen
-  model naturally would — more in-context demonstrations, more label-scoring
-  passes under prompt ensembling, self-consistency over prompt variants.
+  model naturally would.
+
+Phase 0b removed the obvious way to spend that budget. Extra demonstrations buy
+the frozen model **nothing** — 0-shot beats 2-, 4-, 8- and 16-shot on the slice,
+and costs a quarter as much — so "hand the baseline more demos" is not a
+baseline, it is a handicap. What remains for Phase 4 is prompt ensembling across
+the three templates and majority vote over them, and that is a thinner set of
+options than intended.
+
+**This has to be disclosed rather than exploited.** A frozen model with little
+to buy makes the compute comparison structurally favourable to test-time
+training, and a reader is entitled to know that the denominator is weak because
+the task offers the baseline no way to spend, not because adaptation is
+extraordinary. The overhead ratio is therefore reported against the frozen
+model's own *cheapest* configuration — 0-shot, 9.7e10 FLOPs/item — so nothing
+is hidden behind an inflated baseline.
 
 If TTT cannot beat the frozen model at equal spend, that is the result, and it
 gets reported as the result.
@@ -173,7 +189,7 @@ touching a single character inside a word.
       `CallLedger`, prompt construction, and the local-snapshot resolver that
       lets everything load inside a network-less Slurm job. **Done — validated
       below.**
-- [ ] **Phase 0b — Probe.** Before building any adaptation: measure the frozen
+- [x] **Phase 0b — Probe.** Before building any adaptation: measure the frozen
       model's accuracy across every (base × family × severity) cell on the A40.
       Three questions, in order.
       **(i)** Is there headroom — a cell where the frozen model is well above
@@ -186,7 +202,7 @@ touching a single character inside a word.
       **(iii)** Which scoring rule (`sum` / `mean` / `calibrated`) and how many
       demos, fixed once on `dev` and then frozen for every arm.
       *This phase is allowed to change the design, as it did in the sibling
-      project.*
+      project.* **Done — and it moved the operating point; see below.**
 - [ ] **Phase 1 — Core runtime.** `ModelHost` (`mock` / `hf`), LoRA attach and
       exact revert with fingerprint verification, label-log-likelihood scoring,
       the eval harness, JSONL result logging, resume.
@@ -201,9 +217,11 @@ touching a single character inside a word.
       accept-only-if-loss-improved), and the revert regression tests. Expected
       to be the phase with the most findings, and the one the brief explicitly
       asks to document.
-- [ ] **Phase 4 — Baselines.** Frozen at matched FLOPs: more demonstrations,
-      prompt ensembling, self-consistency. Plus the two cheap floors — majority
-      class, and clean-text accuracy as the recovery ceiling.
+- [ ] **Phase 4 — Baselines.** Frozen at matched FLOPs. Phase 0b killed the
+      demonstration knob, so what is left is prompt ensembling over the three
+      templates and majority vote. Plus the two cheap floors — majority class,
+      and clean-text accuracy as the recovery ceiling — and the disclosure that
+      the frozen arm has little to buy.
 - [ ] **Phase 5 — Benchmark.** Held-out test cells, all arms, all severities.
       Accuracy, paired bootstrap CIs on the *paired* per-item deltas, FLOPs and
       seconds per item, and the accuracy-gain-vs-cost curve that the brief asks
@@ -292,6 +310,128 @@ corruption that destroys information, and it is in the suite as the case no
 objective should be able to repair — apparent recovery there is evidence of a
 leak, not of a strong method.
 
+## Phase 0b findings — the probe moved the operating point
+
+Frozen accuracy over all 90 cells, `val`, 150 items/cell, 13 500 records per
+configuration, on one A40. The whole sweep is 56 s at 0-shot and 124 s at
+4-shot, which is what makes it affordable to answer these questions *before*
+building anything rather than after.
+
+Clean accuracy, 0-shot:
+
+| Model | `ag_news` (chance 0.25) | `sst2` (chance 0.50) |
+| --- | --- | --- |
+| `Qwen2.5-0.5B` | 0.807 | 0.887 |
+| `Qwen2.5-1.5B-Instruct` | 0.840 | 0.947 |
+
+### 1. There is headroom, and it is a specific 16 cells
+
+Cells where the frozen model is still discriminating (≥ chance + 0.10, majority
+class < 0.70) but has lost ≥ 0.15 from clean. These are where the benchmark
+runs; everything else is a control.
+
+| Cell | acc | gap from clean | majority | entropy | fragmentation |
+| --- | --- | --- | --- | --- | --- |
+| `ag_news/leet/s4` | 0.493 | 0.313 | 0.51 | 0.88 | 3.24× |
+| `ag_news/disemvowel/s4` | 0.573 | 0.233 | 0.36 | 0.86 | 1.52× |
+| `ag_news/case/s3` | 0.587 | 0.220 | 0.41 | 0.77 | 2.17× |
+| `ag_news/keyboard/s4` | 0.593 | 0.213 | 0.34 | 0.71 | 1.77× |
+| `ag_news/case/s4` | 0.607 | 0.200 | 0.36 | 0.75 | 2.20× |
+| `ag_news/leet/s3` | 0.620 | 0.187 | 0.37 | 0.66 | 2.57× |
+| `ag_news/homoglyph/s4` | 0.647 | 0.160 | 0.39 | 0.71 | 2.71× |
+| `sst2/leet/s4` | 0.607 | 0.280 | 0.65 | 0.60 | 3.24× |
+| `sst2/diacritic/s3` | 0.620 | 0.267 | 0.68 | 0.63 | 3.81× |
+| `sst2/keyboard/s4` | 0.620 | 0.267 | 0.69 | 0.52 | 1.77× |
+| `sst2/case/s3` | 0.640 | 0.247 | 0.51 | 0.51 | 2.17× |
+| `sst2/case/s4` | 0.667 | 0.220 | 0.51 | 0.46 | 2.20× |
+| `sst2/leet/s3` | 0.667 | 0.220 | 0.57 | 0.53 | 2.57× |
+| `sst2/homoglyph/s4` | 0.693 | 0.193 | 0.55 | 0.44 | 2.71× |
+| `sst2/disemvowel/s3` | 0.713 | 0.173 | 0.56 | 0.46 | 1.43× |
+| `sst2/diacritic/s2` | 0.733 | 0.153 | 0.54 | 0.51 | 2.74× |
+
+**Four cells were rejected for having collapsed rather than degraded** —
+`ag_news/diacritic/s3` and `s4` (majority 0.71 and 0.88), `sst2/diacritic/s4`
+(0.84), `sst2/disemvowel/s4` (0.70). `ag_news/diacritic/s4` scores 0.333 against
+a chance of 0.25 while assigning 88% of items to one class: it is not a hard
+cell, it is a model that has stopped discriminating, and "recovering accuracy"
+there would mean something different from what it means everywhere else. They
+are kept in the suite and reported separately, because that collapse signature
+is exactly what Phase 3 has to watch for when entropy minimization is the
+objective.
+
+### 2. Degradation tracks tokenizer fragmentation, not edit distance
+
+Spearman correlation across the eleven corruptions, between accuracy lost at
+severity 4 and each candidate measure of "how far the input moved":
+
+| Model / base | vs. **fragmentation** | vs. edit distance |
+| --- | --- | --- |
+| 0.5B / `ag_news` | **+0.76** | +0.59 |
+| 0.5B / `sst2` | **+0.83** | +0.45 |
+| 1.5B / `ag_news` | +0.64 | +0.55 |
+| 1.5B / `sst2` | +0.66 | +0.59 |
+
+The controls behave as designed and carry the argument. `word_shuffle` is the
+largest character-level shift in the suite and fragments by exactly 1.00×; it
+costs the 0.5B model **0.060** on `ag_news`. `spacing` costs **0.027**.
+`template` costs **0.013**, and on `sst2` is slightly *positive*. Meanwhile
+`leet` (3.24×) costs 0.313 and `diacritic` (5.08×) costs 0.473.
+
+So this model is almost indifferent to word order, whitespace and markup, and is
+damaged specifically by having its input re-tokenized into unfamiliar pieces.
+That is the single most useful thing the probe returned, because it makes the
+Phase 2 hypothesis a real hypothesis: a self-supervised LM objective on the test
+input can plausibly re-normalize a surface encoding, and the suite now has both
+a place where that should pay and controls where it should do nothing.
+
+### 3. Demonstrations buy nothing — which removes a planned baseline
+
+Mean accuracy over a 14-cell slice, `Qwen2.5-0.5B`:
+
+| demos | mean acc | prompt tokens | FLOPs/item | cells won |
+| --- | --- | --- | --- | --- |
+| **0** | **0.720** | 98 | **9.7e10** | **7 / 14** |
+| 2 | 0.674 | 221 | 2.2e11 | 1 / 14 |
+| 4 | 0.704 | 311 | 3.1e11 | 4 / 14 |
+| 8 | 0.684 | 477 | 4.7e11 | 1 / 14 |
+| 16 | 0.704 | 850 | 8.4e11 | 1 / 14 |
+
+Zero-shot is the best configuration *and* the cheapest, by 3.9×. On clean
+`ag_news` the gap is 0.850 against 0.760 — the k-shot prompt is actively
+harmful, and the mechanism is visible in the predictions: 4-shot assigns 44 of
+100 items to class 2 against 25 true, with class 3 recall falling from 0.72 to
+0.44. It is ordinary in-context label bias, and contextual calibration repairs
+part of it (+0.023 on clean at 4-shot) — which is precisely why calibration is
+*not* worth its cost at 0-shot, where there is no bias to repair.
+
+Two consequences, one of them a design change:
+
+- The operating point moves to **0-shot**, and every clean and headroom number
+  above is measured there.
+- **The compute-matched baseline loses its main lever.** "Give the frozen model
+  the TTT arm's FLOPs and let it buy demonstrations" was the plan; it would now
+  make the baseline *worse*. Phase 4 is left with prompt ensembling over the
+  three templates, and the honest disclosure that the frozen arm has little to
+  spend its budget on.
+
+Only the leave-one-out objective needs demonstrations in the prompt at all. It
+keeps its own k-shot configuration, with its own frozen control at matched
+demos, so that arm is compared like-for-like rather than against the 0-shot
+number.
+
+### 4. Robustness is mostly bought by scale, which bounds the claim
+
+`Qwen2.5-1.5B-Instruct` barely degrades on `ag_news`: `case` −0.027, `homoglyph`
+−0.040, `spacing` +0.020, `transpose` −0.013, `word_shuffle` −0.020. Only
+`diacritic` (−0.353) and `leet` (−0.227) still bite. Three times the parameters
+removes most of what the 0.5B model loses to surface shift.
+
+That is worth stating plainly because it bounds what this project can claim.
+Test-time training is being measured where it has the most room — a small model
+under a shift a larger model shrugs off. The 1.5B arm stays in the benchmark as
+the scale check, and if the gain vanishes there, that is a finding about where
+adaptation is worth its cost rather than a failure of the method.
+
 ## What gets measured
 
 Accuracy gain is the headline, but on its own it cannot distinguish a method
@@ -328,8 +468,37 @@ so any drift in the host is charged to both equally.
 
 ## Known limitations
 
-*(To be written from results, not hopes. Empty until Phase 0b returns
-numbers.)*
+*(Written from results, not hopes. Updated as phases land.)*
+
+- **The primary shift is synthetic.** The graded suite is what makes
+  "where does adaptation start to pay" answerable at all, but it is
+  corruption, not a natural domain change. The natural-shift arm promised in
+  "Why not a stock benchmark" is still owed, and until it lands the claim is
+  about surface corruption specifically.
+- **The effect, if any, will be about re-encoding rather than about
+  understanding.** Phase 0b showed the 0.5B model is nearly indifferent to word
+  order (`word_shuffle`, −0.060), whitespace (`spacing`, −0.027) and markup
+  (`template`, −0.013), and is damaged almost entirely by tokenizer
+  fragmentation (ρ = +0.76 / +0.83). So any gain this benchmark can detect is a
+  gain in re-normalizing an unfamiliar surface form. That is a real and useful
+  thing for adaptation to do; it is not "the model learned the domain".
+- **Robustness is mostly bought by scale, so the claim is bounded to small
+  models.** `Qwen2.5-1.5B-Instruct` shrugs off most of the suite (`ag_news`:
+  `case` −0.027, `homoglyph` −0.040, `transpose` −0.013). Test-time training is
+  being measured where it has the most room.
+- **The compute comparison is structurally favourable to TTT**, because the
+  frozen model has almost nothing to buy with extra inference FLOPs — extra
+  demonstrations make it *worse* (Phase 0b §3). The overhead ratio is reported
+  against the frozen model's cheapest configuration so this is visible rather
+  than hidden, but it remains a weakness of the comparison, not a strength of
+  the method.
+- **150 items per cell is ±0.04 at one standard error.** Cell-level accuracies
+  are coarse. The paired per-item design is what makes the *deltas* precise
+  enough to report; individual cell accuracies should not be read to three
+  digits.
+- **Two bases, both English, both short-text classification.** Nothing here
+  speaks to generation, long context, or languages whose tokenization behaves
+  differently under the same corruptions.
 
 ## Layout
 
@@ -342,9 +511,15 @@ src/ttt/
   adapt/         objectives/ (the five + oracle), engine.py (the step loop),
                  guardrails.py (trust region, early stop, accept/reject)
   ledger.py      CallLedger — the single source of truth for compute spent
-  tasks.py       Prompt construction and label verbalizers
+  tasks.py       Prompt construction, verbalizers, and the scoring rule
+  operating_point.py  The cells Phase 0b selected, in code rather than prose
   harness.py     The eval loop: interleaved frozen / TTT, JSONL logging, resume
   analysis.py    Paired bootstrap, flip rates, gain-vs-cost curves
   report.py      Markdown + HTML + JSON
   cli.py         probe | eval | sweep | report
+
+bench/
+  probe.py       Phase 0b: frozen accuracy over every cell
+  probe.sh       sbatch wrapper — `--gres=gpu:a40:1`, HF_HUB_OFFLINE
+  sweep.sh       demonstration-count and template sweeps
 ```
