@@ -16,6 +16,7 @@ import abc
 from dataclasses import dataclass
 from typing import Sequence
 
+from ..adapt.config import AdaptBatch, AdaptConfig, AdaptTrace
 from ..ledger import CallLedger
 from ..tasks import Prompt
 
@@ -79,7 +80,44 @@ class ModelHost(abc.ABC):
         has to be cheap enough to call constantly.
         """
 
-    # -- adaptation: Phase 1 ------------------------------------------------
+    # -- adaptation ---------------------------------------------------------
+
+    @abc.abstractmethod
+    def attach(self, config: AdaptConfig) -> None:
+        """Install the adaptation surface and snapshot its pristine state.
+
+        Called once per run, not once per item. The snapshot taken here is what
+        `revert` restores to, so it must be taken before any gradient has
+        touched anything.
+        """
+
+    @abc.abstractmethod
+    def adapt(
+        self,
+        batches: list[AdaptBatch],
+        config: AdaptConfig,
+        *,
+        ledger: CallLedger,
+        tag: str,
+    ) -> AdaptTrace:
+        """Take `config.steps` gradient steps on `batches`, from the base state.
+
+        Must be self-contained: a fresh optimizer, a scoped RNG, and no
+        dependence on how many items ran before. See the revert contract.
+        """
+
+    @abc.abstractmethod
+    def revert(self) -> None:
+        """Restore the pristine state captured by `attach`."""
+
+    @abc.abstractmethod
+    def verify_revert(self) -> bool:
+        """Exact equality against the pristine snapshot.
+
+        Separate from `fingerprint` on purpose. `fingerprint` is a cheap hash
+        for logging; this is the contract check, and it compares tensors rather
+        than a digest of them so a hash collision cannot certify a leak.
+        """
 
     def n_trainable(self) -> int:
         """Parameters the optimizer updates. Equals `n_params` for full

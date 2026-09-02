@@ -203,9 +203,10 @@ touching a single character inside a word.
       demos, fixed once on `dev` and then frozen for every arm.
       *This phase is allowed to change the design, as it did in the sibling
       project.* **Done — and it moved the operating point; see below.**
-- [ ] **Phase 1 — Core runtime.** `ModelHost` (`mock` / `hf`), LoRA attach and
+- [x] **Phase 1 — Core runtime.** `ModelHost` (`mock` / `hf`), LoRA attach and
       exact revert with fingerprint verification, label-log-likelihood scoring,
-      the eval harness, JSONL result logging, resume.
+      the eval harness, JSONL result logging. **Done — verified on the A40;
+      see below.** Still to add: resume for interrupted runs.
 - [ ] **Phase 2 — Adaptation objectives.** The research core. Five objectives
       built from the context alone, measured separately before any are combined:
       causal-LM on the test input, span-infilling reconstruction, leave-one-out
@@ -432,6 +433,63 @@ under a shift a larger model shrugs off. The 1.5B arm stays in the benchmark as
 the scale check, and if the gain vanishes there, that is a finding about where
 adaptation is worth its cost rather than a failure of the method.
 
+## Phase 1 verification — the revert contract holds on real weights
+
+`tests/test_adapt_runtime.py` checks that the *interface* makes leaks
+inexpressible; those run on CPU against the mock. `bench/verify_runtime.py`
+checks that the implementation honours the contract on an A40, with real LoRA,
+real gradients and real bf16 arithmetic. Every check passes:
+
+| Check | Result |
+| --- | --- |
+| LoRA r=8 trainable fraction | 4 399 104 / 494 032 768 = **0.890%** (336 tensors) |
+| A freshly attached adapter changes no score | pass — B is zero-init, so it is the identity |
+| The objective decreases | 4.1974 → 3.6258 over 5 steps (−0.5715) |
+| Adaptation changes scores | pass |
+| Revert is **bit-identical** to baseline | pass — 0/8 scores differ |
+| Reverted adapter ≡ disabled adapter | pass |
+| Optimizer state does not survive an item | pass — 0/6 repeated traces differ |
+| Frozen scores independent of queue position | pass |
+
+The last two are the leaks that would have been invisible in the numbers. A
+warm Adam state would make item *k* adapt differently from item 1 on identical
+input, and the benchmark would be measuring position in the queue; a leaked RNG
+would make the *frozen* arm's scores depend on how many TTT items preceded it,
+which is worse, because the baseline is supposed to be the fixed point. Both are
+prevented structurally — a fresh optimizer per item, and adaptation wrapped in a
+saved/restored generator state — and both are now measured rather than argued.
+
+### What a gradient step actually costs
+
+| Quantity | Measured |
+| --- | --- |
+| FLOPs per LoRA step | **4.02 NT** (predicted 4NT) |
+| Weight-gradient share of adaptation FLOPs | **0.44%** |
+| 5 steps vs. one frozen answer, FLOPs | **10×** |
+| 5 steps vs. one frozen answer, wall clock | **13.5×** (550 ms vs 41 ms) |
+
+The 0.44% is the compute contract paying for itself. LoRA removes almost the
+entire weight-gradient term — and it is *worth almost nothing*, because that
+term was 0.44% of the bill. Everything else is the forward pass and the
+activation gradients that still have to cross all 494M frozen parameters. A
+ledger that had charged LoRA `2·r/d·NT` would have reported this adaptation as
+roughly half its true cost, and the headline of this project is a cost
+comparison.
+
+Wall clock (13.5×) exceeds FLOPs (10×) because a five-step adaptation on one
+short document is small-batch work with optimizer overhead per step, while the
+frozen forward pass batches across items. That gap is real and gets reported:
+FLOPs are the fair algorithmic comparison, seconds are what a deployment pays.
+
+**The FLOP-per-token denominator was wrong until this run caught it.** `Totals.
+tokens` counts token-*passes* — a training step charges the same tokens to both
+the forward and the backward — so dividing FLOPs by it reported a 4NT step as
+2.01NT. The ledger now also tracks `tokens_fwd`, which counts each token once,
+and every per-token figure divides by that. The arithmetic was correct
+throughout; the check written to confirm it was not, which is a useful reminder
+that an accounting contract needs its own test rather than a plausible-looking
+assertion.
+
 ## What gets measured
 
 Accuracy gain is the headline, but on its own it cannot distinguish a method
@@ -508,7 +566,8 @@ src/ttt/
                  datasets.py (cached loaders), suite.py (cells, splits, pool)
   backends/      base.py (ModelHost), mock.py (deterministic, CPU), hf.py,
                  paths.py (local snapshot resolver — Slurm jobs have no network)
-  adapt/         objectives/ (the five + oracle), engine.py (the step loop),
+  adapt/         config.py (AdaptConfig / AdaptBatch / AdaptTrace),
+                 objectives/ (the five + oracle),
                  guardrails.py (trust region, early stop, accept/reject)
   ledger.py      CallLedger — the single source of truth for compute spent
   tasks.py       Prompt construction, verbalizers, and the scoring rule

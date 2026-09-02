@@ -82,3 +82,27 @@ def test_summary_is_json_shaped():
     s = led.summary()
     assert set(s) == {"total", "by_tag", "by_kind"}
     assert s["by_tag"]["a"]["flops"] == 2 * N * T
+
+
+def test_tokens_fwd_counts_each_token_once():
+    """`tokens` is token-*passes*: a step charges the same tokens to both the
+    forward and the backward. Dividing FLOPs by it makes a 4NT LoRA step read
+    as 2NT — which is exactly the error the compute contract exists to prevent,
+    and it was live in bench/verify_runtime.py until the A40 run caught it."""
+    led = CallLedger()
+    led.forward(tag="ttt.adapt", model="m", n_params=N, tokens=T)
+    led.backward(tag="ttt.adapt", model="m", n_params=N, n_trainable=1_000_000, tokens=T)
+
+    assert led.total.tokens == 2 * T  # two passes over T tokens
+    assert led.total.tokens_fwd == T  # T distinct tokens
+
+    nt = led.total.flops / (N * led.total.tokens_fwd)
+    assert 4.0 < nt < 4.01, nt
+
+
+def test_tokens_fwd_survives_prefix_aggregation():
+    led = CallLedger()
+    led.forward(tag="ttt.adapt", model="m", n_params=N, tokens=T)
+    led.backward(tag="ttt.adapt", model="m", n_params=N, n_trainable=N, tokens=T)
+    led.forward(tag="ttt.answer", model="m", n_params=N, tokens=T)
+    assert led.tags_with_prefix("ttt").tokens_fwd == 2 * T

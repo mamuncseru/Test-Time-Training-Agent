@@ -55,7 +55,13 @@ class Entry:
 @dataclass
 class Totals:
     entries: int = 0
+    # Token-passes: a training step charges the same tokens twice, once to the
+    # forward and once to the backward. That is the honest count of work, but it
+    # is the wrong denominator for "FLOPs per token" — dividing by it makes a
+    # 4NT LoRA step read as 2NT. `tokens_fwd` counts each token once and is what
+    # every per-token figure in this project divides by.
     tokens: int = 0
+    tokens_fwd: int = 0
     flops: float = 0.0
     wall_s: float = 0.0
     flops_forward: float = 0.0
@@ -65,6 +71,8 @@ class Totals:
     def add(self, e: Entry) -> None:
         self.entries += 1
         self.tokens += e.tokens
+        if e.kind == "forward":
+            self.tokens_fwd += e.tokens
         self.flops += e.flops
         self.wall_s += e.wall_s
         self.flops_forward += e.flops_forward
@@ -215,6 +223,7 @@ class CallLedger:
             if tag == prefix or tag.startswith(prefix + "."):
                 out.entries += t.entries
                 out.tokens += t.tokens
+                out.tokens_fwd += t.tokens_fwd
                 out.flops += t.flops
                 out.wall_s += t.wall_s
                 out.flops_forward += t.flops_forward

@@ -19,4 +19,4 @@ export TOKENIZERS_PARALLELISM=false
 echo "node=$(hostname) job=${SLURM_JOB_ID:-none} $(date)"
 nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader || true
 
-python3 bench/probe.py "$@"
+python3 "${TTT_SCRIPT:-bench/probe.py}" "$@"

@@ -15,8 +15,10 @@ that remains meaningful is contextual calibration.
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Sequence
 
+from ..adapt.config import AdaptBatch, AdaptConfig, AdaptTrace
 from ..ledger import CallLedger
 from ..tasks import Prompt
 from .base import LabelScores, ModelHost
@@ -91,6 +93,8 @@ class HFHost(ModelHost):
         self.model.eval()
         self.n_params = sum(p.numel() for p in self.model.parameters())
         self._cont_cache: dict[tuple[str, ...], list[int]] = {}
+        self._pristine: dict[str, "object"] = {}
+        self._config: AdaptConfig | None = None
 
     # -- scoring ------------------------------------------------------------
 
@@ -168,3 +172,187 @@ class HFHost(ModelHost):
 
     def n_trainable(self) -> int:
         return sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+
+    # -- adaptation ---------------------------------------------------------
+
+    def attach(self, config: AdaptConfig) -> None:
+        """Install the adaptation surface and snapshot its pristine state."""
+        torch = self._torch
+
+        if config.surface == "lora":
+            from peft import LoraConfig, get_peft_model
+
+            self.model = get_peft_model(
+                self.model,
+                LoraConfig(
+                    r=config.lora_r,
+                    lora_alpha=config.lora_alpha,
+                    lora_dropout=config.lora_dropout,
+                    target_modules=list(config.lora_targets),
+                    bias="none",
+                    task_type="CAUSAL_LM",
+                ),
+            )
+        elif config.surface == "full":
+            for p in self.model.parameters():
+                p.requires_grad_(True)
+        elif config.surface == "layernorm":
+            for name, p in self.model.named_parameters():
+                p.requires_grad_("norm" in name.lower() or "ln" in name.lower())
+        else:
+            raise ValueError(f"unknown adaptation surface {config.surface!r}")
+
+        self._config = config
+        # The snapshot is taken here, before any gradient exists, and cloned so
+        # it cannot alias a tensor the optimizer is about to write through.
+        self._pristine = {
+            n: p.detach().clone()
+            for n, p in self.model.named_parameters()
+            if p.requires_grad
+        }
+        if not self._pristine:
+            raise RuntimeError(f"surface {config.surface!r} left nothing trainable")
+        self.model.eval()  # no dropout, no batchnorm drift, even while training
+
+    def adapt(
+        self,
+        batches: list[AdaptBatch],
+        config: AdaptConfig,
+        *,
+        ledger: CallLedger,
+        tag: str,
+    ) -> AdaptTrace:
+        torch = self._torch
+        if self._config is None:
+            raise RuntimeError("call attach() before adapt()")
+        if not batches:
+            return AdaptTrace(abort_reason="no batches")
+
+        trace = AdaptTrace()
+        n_train = self.n_trainable()
+        params = [p for p in self.model.parameters() if p.requires_grad]
+
+        # A fresh optimizer per item. Adam moments carried across items would
+        # mean item k is adapted from a warm optimizer, and the benchmark would
+        # be measuring an ordering artefact rather than adaptation.
+        opt = torch.optim.AdamW(params, lr=config.lr, weight_decay=config.weight_decay)
+
+        # A scoped RNG. Any stochasticity here (dropout, if it is ever enabled)
+        # would otherwise advance the global generator, making the *frozen*
+        # arm's scores depend on how many TTT items happened to run before it.
+        rng_state = torch.get_rng_state()
+        cuda_rng_state = (
+            torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        )
+        torch.manual_seed(config.seed)
+
+        try:
+            with ledger.timed() as total_t:
+                for step in range(config.steps):
+                    opt.zero_grad(set_to_none=True)
+                    loss, tokens = self._objective_loss(batches)
+
+                    if not torch.isfinite(loss):
+                        trace.diverged = True
+                        trace.abort_reason = f"non-finite loss at step {step}"
+                        break
+
+                    loss.backward()
+                    gn = float(
+                        torch.nn.utils.clip_grad_norm_(
+                            params,
+                            config.grad_clip if config.grad_clip else float("inf"),
+                        )
+                    )
+                    trace.losses.append(float(loss.detach()))
+                    trace.grad_norms.append(gn)
+                    trace.tokens += tokens
+
+                    ledger.forward(
+                        tag=tag, model=self.name, n_params=self.n_params, tokens=tokens
+                    )
+                    ledger.backward(
+                        tag=tag, model=self.name, n_params=self.n_params,
+                        n_trainable=n_train, tokens=tokens,
+                    )
+                    ledger.optim(tag=tag, model=self.name, n_trainable=n_train)
+
+                    if not math.isfinite(gn) or gn > config.max_grad_norm_abort:
+                        trace.diverged = True
+                        trace.abort_reason = f"grad norm {gn:.3e} at step {step}"
+                        break
+
+                    opt.step()
+                    trace.steps_taken += 1
+            trace.wall_s = total_t[0]
+        finally:
+            # Restored even if adaptation threw, so one bad item cannot silently
+            # shift every later frozen score.
+            torch.set_rng_state(rng_state)
+            if cuda_rng_state is not None:
+                torch.cuda.set_rng_state_all(cuda_rng_state)
+
+        return trace
+
+    def _objective_loss(self, batches: list[AdaptBatch]):
+        """Mean token cross-entropy over the masked positions of every batch.
+
+        Padded into one tensor rather than looped, so `steps` means the same
+        number of optimizer updates regardless of how many batches an objective
+        produced.
+        """
+        torch = self._torch
+        pad = self.tok.pad_token_id
+        width = max(len(b.input_ids) for b in batches)
+
+        ids = torch.full((len(batches), width), pad, dtype=torch.long)
+        attn = torch.zeros((len(batches), width), dtype=torch.long)
+        mask = torch.zeros((len(batches), width), dtype=torch.long)
+        for i, b in enumerate(batches):
+            n = len(b.input_ids)
+            # Right padding here (scoring uses left) because the loss is gathered
+            # by an explicit mask rather than by position -1.
+            ids[i, :n] = torch.tensor(b.input_ids, dtype=torch.long)
+            attn[i, :n] = 1
+            mask[i, :n] = torch.tensor(b.loss_mask, dtype=torch.long)
+
+        ids, attn, mask = ids.to(self.device), attn.to(self.device), mask.to(self.device)
+        logits = self.model(input_ids=ids, attention_mask=attn).logits
+
+        # Predict position t from everything before it: targets are shifted left.
+        tgt = ids[:, 1:]
+        tgt_mask = mask[:, 1:]
+        lp = torch.log_softmax(logits[:, :-1, :].float(), dim=-1)
+        picked = lp.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+        n_targets = tgt_mask.sum()
+        loss = -(picked * tgt_mask).sum() / n_targets.clamp(min=1)
+        return loss, int(attn.sum().item())
+
+    def revert(self) -> None:
+        torch = self._torch
+        with torch.no_grad():
+            for n, p in self.model.named_parameters():
+                if p.requires_grad:
+                    p.copy_(self._pristine[n])
+
+    def verify_revert(self) -> bool:
+        torch = self._torch
+        with torch.no_grad():
+            for n, p in self.model.named_parameters():
+                if p.requires_grad and not torch.equal(p, self._pristine[n]):
+                    return False
+        return True
+
+    def frozen_context(self):
+        """Score with the adapter disabled, for the paired frozen arm.
+
+        Lets both arms come off one loaded model. It is also a cross-check on
+        `revert`: after reverting, LoRA's B matrices are back to zero, so the
+        adapter is the identity and scores taken inside this context must match
+        scores taken outside it exactly.
+        """
+        import contextlib
+
+        if hasattr(self.model, "disable_adapter"):
+            return self.model.disable_adapter()
+        return contextlib.nullcontext()
