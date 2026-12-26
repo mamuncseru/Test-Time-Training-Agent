@@ -1,0 +1,96 @@
+site_name: Test-Time Training Agent
+site_description: >-
+  Adapting a small open-weights language model with gradient steps on the test
+  input alone, reverting bit-exact after every item, and measuring accuracy gain
+  against honest 4NT LoRA FLOPs across a graded distribution-shift suite.
+site_url: https://mamuncseru.github.io/Test-Time-Training-Agent/
+repo_url: https://github.com/mamuncseru/Test-Time-Training-Agent
+repo_name: mamuncseru/Test-Time-Training-Agent
+edit_uri: ""
+copyright: Research project · work in progress
+
+theme:
+  name: material
+  custom_dir: overrides
+  palette:
+    - scheme: default
+      primary: pink
+      accent: deep purple
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: pink
+      accent: deep purple
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  icon:
+    repo: fontawesome/brands/github
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - search.suggest
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.arithmatex:
+      generic: true
+  - toc:
+      permalink: true
+
+plugins:
+  - search
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/mamuncseru/Test-Time-Training-Agent
+  generator: false
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - End-to-End Guide: end-to-end.md
+  - Tutorials:
+      - Overview: tutorials/index.md
+      - "01 · Meet the graded shift suite": tutorials/shift-suite.md
+      - "02 · Isolation and bit-exact revert": tutorials/contracts-and-revert.md
+      - "03 · Honest LoRA FLOP accounting": tutorials/call-ledger.md
+      - "04 · Scoring, calibration, and paired deltas": tutorials/scoring-and-analysis.md
+  - Concepts: concepts.md
+  - Guides:
+      - Adding an adaptation objective: guides/new-objective.md
+      - Running on a GPU cluster: guides/cluster.md
+  - Results: results.md
+  - Roadmap: roadmap.md
+  - Source ↗: https://github.com/mamuncseru/Test-Time-Training-Agent

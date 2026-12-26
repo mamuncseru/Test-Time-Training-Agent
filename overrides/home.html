@@ -1,0 +1,241 @@
+{% extends "main.html" %}
+
+{% block content %}
+<style>
+  /* Landing page only: let the sections run edge to edge. */
+  .md-content__inner { margin: 0 !important; padding: 0 !important; max-width: 100% !important; }
+  .md-content__inner::before { display: none; }
+  .md-main__inner.md-grid { margin-top: 0 !important; max-width: 100% !important; }
+  .md-content { max-width: 100% !important; }
+</style>
+
+{# ══════════════════════════════════════════════════════════════
+   HERO
+══════════════════════════════════════════════════════════════ #}
+<section class="ag-hero">
+  <div class="ag-hero__inner">
+    <div>
+      <span class="ag-badge">Research benchmark</span>
+      <span class="ag-badge ag-badge--wip">Work in progress</span>
+      <h1>Gradient steps at test time,<br><em>billed to the last FLOP.</em></h1>
+      <p class="ag-hero__sub">
+        Take a small open-weights model, adapt it with a handful of self-supervised
+        gradient steps on the test input alone, answer, and revert the weights
+        bit-exact. Measured across a 90-cell graded distribution-shift suite
+        against the same model frozen, with honest 4NT LoRA accounting.
+      </p>
+      <div class="ag-hero__actions">
+        <a href="getting-started/" class="ag-btn ag-btn--primary">Get started →</a>
+        <a href="results/" class="ag-btn ag-btn--outline">See the results</a>
+      </div>
+    </div>
+    <div class="ag-hero__code">
+      <div class="ag-window">
+        <div class="ag-window__bar">
+          <span class="ag-window__dot"></span><span class="ag-window__dot"></span><span class="ag-window__dot"></span>
+          <span class="ag-window__title">python bench/verify_runtime.py · Qwen2.5-0.5B on A40</span>
+        </div>
+<pre><span class="cm"># Phase 1 contract check: real LoRA (r=8), bf16, 494.0M params</span>
+<span class="kw">check                             result</span>
+LoRA trainable fraction           <span class="num">0.890%</span> (336 tensors)
+objective loss (5 steps)          <span class="ok">4.1974 -&gt; 3.6258</span> (-0.5715)
+<span class="hl">revert bit-identical to base      <span class="ok">PASS</span>   (0/8 scores differ)</span>optimizer state leak              <span class="ok">PASS</span>   (0/6 traces differ)
+frozen score queue independence   <span class="ok">PASS</span>
+<span class="lo">FLOPs per LoRA step               <span class="num">4.02 NT</span> (wgt-grad 0.44%)</span>5 steps vs. 1 frozen answer       <span class="num">10x</span> FLOPs · <span class="num">13.5x</span> wall clock
+
+<span class="cm"># Phases 0a, 0b, 1 verified on A40.</span>
+<span class="cm"># Phase 2 (adaptation objectives) is next.</span></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+{# ══════════════════════════════════════════════════════════════
+   THE QUESTION
+══════════════════════════════════════════════════════════════ #}
+<section class="ag-section">
+  <div class="ag-section__inner">
+    <div class="ag-section__label">The question</div>
+    <h2>When is a test-time gradient step worth its compute?</h2>
+    <div class="ag-question">
+      Is a gradient step at test time worth more than the same FLOPs spent on
+      inference — and does the answer depend on how far the input has drifted
+      from the training distribution?
+    </div>
+    <p class="ag-section__desc">
+      A single shifted test set can only answer "did it help". This benchmark
+      uses a <strong>90-cell graded shift suite</strong> (two base datasets,
+      eleven deterministic corruptions across four severities plus clean
+      controls) that separates <strong>tokenizer fragmentation</strong> from
+      <strong>semantic damage</strong>, so adaptation can be tested along an
+      ordered severity axis instead of hidden inside one average.
+    </p>
+  </div>
+</section>
+
+{# ══════════════════════════════════════════════════════════════
+   DESIGN PRINCIPLES
+══════════════════════════════════════════════════════════════ #}
+<section class="ag-section ag-section--alt">
+  <div class="ag-section__inner">
+    <div class="ag-section__label">Design principles</div>
+    <h2>Three contracts, enforced in code</h2>
+    <p class="ag-section__desc">
+      A test-time-training result is only as honest as its isolation, its
+      accounting, and its revert. All three are enforced by the test suite and
+      verified on real weights.
+    </p>
+    <div class="ag-grid">
+      <div class="ag-card">
+        <div class="ag-card__icon">🔒</div>
+        <h3>Isolation</h3>
+        <p>Objectives receive <code>UnlabeledItem</code>, which has no
+          <code>label</code> or <code>clean_text</code> field at all.
+          <code>test_isolation.py</code> checks both the type boundary
+          and objective source code.</p>
+      </div>
+      <div class="ag-card">
+        <div class="ag-card__icon">🧾</div>
+        <h3>Honest 4NT accounting</h3>
+        <p>LoRA shrinks weight gradients, not activation gradients.
+          <code>CallLedger</code> bills forward (2NT), activation gradients
+          (2NT), and weight gradients (2N<sub>train</sub>T) separately so LoRA
+          is charged its true ~4NT cost.</p>
+      </div>
+      <div class="ag-card">
+        <div class="ag-card__icon">🔁</div>
+        <h3>Bit-exact revert</h3>
+        <p>After every item, weights are restored from a pristine snapshot with
+          TF32 disabled, a fresh optimizer per item, and a scoped RNG.
+          <code>verify_revert()</code> checks exact tensor equality.</p>
+      </div>
+      <div class="ag-card">
+        <div class="ag-card__icon">📐</div>
+        <h3>Orthogonal shift axes</h3>
+        <p><code>word_shuffle</code> fragments tokens by 1.00× while permuting
+          words; <code>diacritic</code> fragments by 5.08× while leaving words
+          readable. The suite separates surface encoding from semantics.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+{# ══════════════════════════════════════════════════════════════
+   FINDINGS
+══════════════════════════════════════════════════════════════ #}
+<section class="ag-section">
+  <div class="ag-section__inner">
+    <div class="ag-section__label">What the numbers say so far</div>
+    <h2>Phase 0b probe and Phase 1 runtime verification</h2>
+    <p class="ag-section__desc">
+      Measured on <code>Qwen2.5-0.5B</code> (and <code>Qwen2.5-1.5B-Instruct</code>
+      as scale check) over 90 cells on an A40 before any adaptation objective is
+      built. Full tables are on the <a href="results/">results page</a>.
+    </p>
+    <div class="ag-grid">
+      <div class="ag-card">
+        <div class="ag-stat">+0.76 / +0.83</div>
+        <h3>Degradation tracks fragmentation</h3>
+        <p>Spearman ρ between accuracy lost at s4 and tokenizer fragmentation on
+          <code>ag_news</code> / <code>sst2</code>, versus +0.59 / +0.45 for
+          character edit distance.</p>
+      </div>
+      <div class="ag-card">
+        <div class="ag-stat">0-shot <small>(3.9× cheaper)</small></div>
+        <h3>Demonstrations hurt and cost more</h3>
+        <p>0-shot scored 0.720 mean accuracy at 9.7e10 FLOPs/item, beating 2-,
+          4-, 8-, and 16-shot (0.674–0.704) and moving the benchmark operating
+          point to 0-shot.</p>
+      </div>
+      <div class="ag-card">
+        <div class="ag-stat">4.02 NT</div>
+        <h3>True cost of a LoRA step</h3>
+        <p>Weight gradients are only 0.44% of adaptation FLOPs. Five LoRA steps
+          cost 10× the FLOPs and 13.5× the wall clock of one frozen answer
+          (550 ms vs. 41 ms).</p>
+      </div>
+      <div class="ag-card">
+        <div class="ag-stat">0 / 8 <small>differ</small></div>
+        <h3>Bit-exact revert on real weights</h3>
+        <p>Verified across 336 LoRA tensors on A40 bf16: every score returns
+          bit-identical to baseline, with 0/6 repeated traces differing and no
+          queue-order drift.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+{# ══════════════════════════════════════════════════════════════
+   TUTORIALS
+══════════════════════════════════════════════════════════════ #}
+<section class="ag-section ag-section--alt">
+  <div class="ag-section__inner">
+    <div class="ag-section__label">Learn by doing</div>
+    <h2>Tutorials</h2>
+    <p class="ag-section__desc">Every tutorial runs on a laptop CPU with no GPU required.</p>
+    <div class="ag-grid">
+      <a href="tutorials/shift-suite/" class="ag-tut">
+        <div class="ag-tut__head"><div class="ag-tut__num">Tutorial 01</div><h3>Meet the graded shift suite</h3></div>
+        <div class="ag-tut__body">
+          <p>Inspect the five corruption families, deterministic BLAKE2b seeding,
+            disjoint splits, and how fragmentation separates from edit distance.</p>
+          <div class="ag-tags"><span class="ag-tag">Shift suite</span><span class="ag-tag">CPU</span><span class="ag-tag">10 min</span></div>
+          <span class="ag-tut__link">Read tutorial →</span>
+        </div>
+      </a>
+      <a href="tutorials/contracts-and-revert/" class="ag-tut">
+        <div class="ag-tut__head"><div class="ag-tut__num">Tutorial 02</div><h3>Isolation and bit-exact revert</h3></div>
+        <div class="ag-tut__body">
+          <p>Walk through <code>UnlabeledItem</code>, attach an adapter on
+            <code>MockHost</code>, run an adaptation step, and verify exact
+            weight reversion.</p>
+          <div class="ag-tags"><span class="ag-tag">Contracts</span><span class="ag-tag">CPU</span><span class="ag-tag">10 min</span></div>
+          <span class="ag-tut__link">Read tutorial →</span>
+        </div>
+      </a>
+      <a href="tutorials/call-ledger/" class="ag-tut">
+        <div class="ag-tut__head"><div class="ag-tut__num">Tutorial 03</div><h3>Honest LoRA FLOP accounting</h3></div>
+        <div class="ag-tut__body">
+          <p>Compare LoRA (4.02 NT) against full fine-tuning (6.06 NT) in
+            <code>CallLedger</code>, and see why <code>tokens_fwd</code> is the
+            only valid per-token denominator.</p>
+          <div class="ag-tags"><span class="ag-tag">Compute</span><span class="ag-tag">CPU</span><span class="ag-tag">10 min</span></div>
+          <span class="ag-tut__link">Read tutorial →</span>
+        </div>
+      </a>
+      <a href="tutorials/scoring-and-analysis/" class="ag-tut">
+        <div class="ag-tut__head"><div class="ag-tut__num">Tutorial 04</div><h3>Scoring, calibration, and paired deltas</h3></div>
+        <div class="ag-tut__body">
+          <p>Score a cell with raw label log-likelihoods, compare
+            <code>Scoring.SUM</code> vs. contextual calibration, and compute
+            paired bootstrap CIs and flip rates.</p>
+          <div class="ag-tags"><span class="ag-tag">Analysis</span><span class="ag-tag">CPU</span><span class="ag-tag">15 min</span></div>
+          <span class="ag-tut__link">Read tutorial →</span>
+        </div>
+      </a>
+    </div>
+  </div>
+</section>
+
+{# ══════════════════════════════════════════════════════════════
+   QUICK START
+══════════════════════════════════════════════════════════════ #}
+<section class="ag-section">
+  <div class="ag-section__inner">
+    <div class="ag-section__label">Quick start</div>
+    <h2>From clone to verified contracts in two minutes</h2>
+    <p class="ag-section__desc">The shift suite, ledger, mock host, and 67 unit tests run on CPU with no GPU.</p>
+    <div class="ag-steps">
+      <div class="ag-step"><div class="ag-step__num">01</div><h4>Clone</h4>
+        <p><code>git clone https://github.com/mamuncseru/Test-Time-Training-Agent</code></p></div>
+      <div class="ag-step"><div class="ag-step__num">02</div><h4>Install</h4>
+        <p><code>pip install -r requirements.txt</code></p></div>
+      <div class="ag-step"><div class="ag-step__num">03</div><h4>Verify</h4>
+        <p><code>pytest</code>, 67 passed, 1 skipped (Phase 2 objectives)</p></div>
+      <div class="ag-step"><div class="ag-step__num">04</div><h4>Probe on GPU</h4>
+        <p><code>python bench/probe.py --demos 0</code> and <code>python bench/verify_runtime.py</code></p></div>
+    </div>
+    <a href="getting-started/" class="ag-btn ag-btn--primary">Read the full guide →</a>
+  </div>
+</section>
+{% endblock %}
